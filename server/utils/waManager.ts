@@ -1,3 +1,4 @@
+// server/utils/waManager.ts
 import fs from 'fs'
 import path from 'path'
 import pino from 'pino'
@@ -82,13 +83,17 @@ export function getSessionSnapshot(sessionIdInput?: string) {
     }
   }
 
+  const hasActiveSock = Boolean(s.sock && s.sock.user)
+  const effectiveStatus: WaConnectionStatus =
+    s.status === 'connected' && !hasActiveSock ? 'connecting' : s.status
+  const isConnected = effectiveStatus === 'connected' && hasActiveSock
   const livePhone = extractPhoneFromJid(s.sock?.user?.id) || s.phone
 
   return {
     sessionId: s.sessionId,
-    status: s.status,
-    connected: s.status === 'connected' && Boolean(s.sock),
-    qr: s.status === 'qr' ? s.qrDataUrl : null,
+    status: effectiveStatus,
+    connected: isConnected,
+    qr: effectiveStatus === 'qr' ? s.qrDataUrl : null,
     phone: livePhone,
     updatedAt: s.updatedAt
   }
@@ -160,6 +165,15 @@ export async function startWaSession(sessionIdInput?: string): Promise<WaSession
       updatedAt: new Date().toISOString()
     }
 
+    if (current.sock) {
+      try {
+        current.sock.ev.removeAllListeners('connection.update')
+        current.sock.ev.removeAllListeners('creds.update')
+        current.sock.end(undefined)
+      } catch {}
+      current.sock = null
+    }
+
     current.status = 'connecting'
     current.connected = false
     current.qrDataUrl = null
@@ -167,7 +181,16 @@ export async function startWaSession(sessionIdInput?: string): Promise<WaSession
     sessions[sessionId] = current
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir)
-    const { version } = await fetchLatestBaileysVersion()
+
+    let version: [number, number, number] = [2, 3000, 1015901307]
+    try {
+      const latest = await fetchLatestBaileysVersion()
+      if (latest?.version) {
+        version = latest.version
+      }
+    } catch {
+      console.warn(`[WA:${sessionId}] Gagal ambil versi terbaru Baileys, pakai fallback version.`)
+    }
 
     const sock = makeWASocket({
       version,
@@ -178,7 +201,9 @@ export async function startWaSession(sessionIdInput?: string): Promise<WaSession
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
       browser: ['Ubuntu', 'Chrome', '20.04.0'],
-      connectTimeoutMs: 60000
+      connectTimeoutMs: 60000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 25000
     })
 
     current.sock = sock
@@ -202,17 +227,24 @@ export async function startWaSession(sessionIdInput?: string): Promise<WaSession
 
       if (connection === 'open') {
         target.status = 'connected'
-        target.connected = true
+        target.connected = Boolean(sock.user)
         target.qrDataUrl = null
-        target.phone = extractPhoneFromJid(sock.user?.id)
+        target.phone = extractPhoneFromJid(sock.user?.id) || target.phone
         target.updatedAt = new Date().toISOString()
       }
 
       if (connection === 'close') {
         const statusCode = (lastDisconnect?.error as any)?.output?.statusCode
         const isLoggedOut = statusCode === DisconnectReason.loggedOut
+        const isReplaced = statusCode === 440
 
-        target.sock = null
+        console.warn(
+          `[WA:${sessionId}] Koneksi tertutup. statusCode=${statusCode}, loggedOut=${isLoggedOut}, replaced=${isReplaced}`
+        )
+
+        if (target.sock === sock) {
+          target.sock = null
+        }
         target.connected = false
         target.qrDataUrl = null
         target.updatedAt = new Date().toISOString()
@@ -224,11 +256,14 @@ export async function startWaSession(sessionIdInput?: string): Promise<WaSession
         }
 
         target.status = 'connecting'
+        const delayReconnect = isReplaced ? 10000 : 7000
+
         reconnectTimers[sessionId] = setTimeout(() => {
-          if (sessions[sessionId] && sessions[sessionId].status !== 'connected') {
+          const latest = sessions[sessionId]
+          if (latest && !(latest.status === 'connected' && latest.connected && latest.sock)) {
             startWaSession(sessionId).catch(() => {})
           }
-        }, 4000)
+        }, delayReconnect)
       }
     })
 
@@ -248,6 +283,8 @@ export async function logoutWaSession(sessionIdInput?: string) {
   const s = sessions[sessionId]
   if (s?.sock) {
     try {
+      s.sock.ev.removeAllListeners('connection.update')
+      s.sock.ev.removeAllListeners('creds.update')
       await s.sock.logout()
     } catch {}
   }
